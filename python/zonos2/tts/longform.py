@@ -181,6 +181,61 @@ def windowed_context_indices(
     return idx
 
 
+def _silence_rows_present(
+    silence_rows: torch.Tensor, context_rows: Sequence[Sequence[int]], n_codebooks: int,
+) -> int:
+    """Count the rows of the silence lead-in that the context already ends with.
+
+    Only the positions that hold silence are compared: column ``j`` of row ``k``
+    for ``j <= k``. Fewer than ``n_codebooks`` rows do not hold one whole silent
+    frame and can match by chance, so they do not count.
+    """
+    for count in range(min(len(silence_rows), len(context_rows)), n_codebooks - 1, -1):
+        tail = context_rows[len(context_rows) - count:]
+        if all(
+            int(tail[k][j]) == int(silence_rows[k, j])
+            for k in range(count)
+            for j in range(min(k, n_codebooks - 1) + 1)
+        ):
+            return count
+    return 0
+
+
+def silence_after_reference(
+    silence_rows: torch.Tensor,
+    lookahead: Sequence[Sequence[int]],
+    *,
+    n_codebooks: int,
+    codebook_size: int = 1024,
+    context_rows: Sequence[Sequence[int]] = (),
+) -> torch.Tensor:
+    """Prompt rows that put a short silence after a reference utterance.
+
+    A chunk that continues a reference directly starts by finishing the last
+    sound of the reference, so that sound is heard at the start of every chunk.
+    Ending the prefix with silence makes the chunk start the way a fresh request
+    does.
+
+    ``silence_rows`` is the sheared silence lead-in that a fresh prompt ends with
+    (:meth:`TTSPromptBuilder.silence_lead_in`). In its first ``n_codebooks - 1``
+    rows, column ``j`` of row ``k`` belongs to an earlier frame when ``j > k``
+    and holds padding. ``lookahead`` holds the rows that the model generated
+    after the end of the reference. They carry exactly those delayed codes, so
+    the reference stays complete in the prompt. A position without a saved audio
+    code keeps its padding.
+
+    A saved prompt can be stored with the start of this silence already at its
+    end. Pass its rows as ``context_rows``: the rows that are already there are
+    left out, so that the prompt holds the lead-in once.
+    """
+    rows = silence_rows.clone()
+    for k, saved in enumerate(list(lookahead)[: n_codebooks - 1]):
+        for j in range(k + 1, min(n_codebooks, len(saved))):
+            if 0 <= int(saved[j]) < codebook_size:
+                rows[k, j] = int(saved[j])
+    return rows[_silence_rows_present(silence_rows, context_rows, n_codebooks):]
+
+
 def build_continuation_prompt(
     prompt_builder: TTSPromptBuilder,
     context_text: str,
@@ -191,6 +246,7 @@ def build_continuation_prompt(
     speaking_rate_bucket: int | None = None,
     quality_buckets: Sequence[int | None] | None = None,
     speaker_slot: torch.Tensor | None = None,
+    silence_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Build a pre-tokenized continuation prompt for a non-first chunk.
 
@@ -198,6 +254,7 @@ def build_continuation_prompt(
       [optional speaker slot]
       text rows for ``context_text + " " + cur_text``  (BOS..EOS, no silence)
       audio-prefix rows = each frame of ``context_codes`` + text-padding col
+      [optional silence rows, see :func:`silence_after_reference`]
 
     ``context_text`` is the concatenation of the previous ``context`` chunks'
     text and ``context_codes`` is the concatenation of those chunks' trimmed
@@ -223,5 +280,7 @@ def build_continuation_prompt(
         )
         text_col = torch.full((audio.shape[0], 1), int(text_vocab), dtype=text_rows.dtype)
         parts.append(torch.cat([audio, text_col], dim=1))
+        if silence_rows is not None:
+            parts.append(silence_rows.to(dtype=text_rows.dtype))
 
     return torch.cat(parts, dim=0)

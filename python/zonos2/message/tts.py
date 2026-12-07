@@ -76,6 +76,15 @@ class TTSContinuationContext:
     # IDs of the generated chunks, not of the HTTP cache entries.
     anchor_source: str | None = None
     history_sources: List[str | None] = field(default_factory=list)
+    # The anchor is a reference: one complete utterance. A later chunk that
+    # continues it alone starts after a short silence, so no sound of the
+    # reference is carried into the new audio. With long_form_chain_chunks above
+    # 1, history holds the chunks of the current group, which the next chunk of
+    # that group also continues.
+    reference: bool = False
+    # Rows generated after the end of the reference. They hold the delayed codes
+    # of its last frames (the same rows as TTSAudioTail.lookahead).
+    reference_lookahead: List[List[int]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -140,7 +149,22 @@ class TTSTokenizeMsg(BaseTTSTokenizerMsg):
     # How to split text into chunks: "word" (greedy word packing) or "sentence"
     # (pack whole sentences, falling back to words for over-long sentences).
     long_form_split_mode: str = "word"
+    # Chunks chain in groups of this size, which stops a change in the voice from
+    # building up. The first chunk becomes a reference (see
+    # TTSContinuationContext.reference). The first chunk of each group continues
+    # the reference alone, and the other chunks of the group also continue the
+    # chunk before them. 1 makes every chunk continue the reference alone. None
+    # never goes back to the first chunk, except that chunks made from a
+    # reference then all continue it alone.
+    long_form_chain_chunks: int | None = None
+    long_form_chain_strength: float | None = None
+    long_form_retry_final_chunk: bool = False
+    long_form_retry_uncommitted_chunks: bool = False
+    long_form_group_end_fallback: bool = False
     retain_continuation: bool = False
+    # Save this response as a reference (see TTSContinuationContext.reference).
+    # It is one chunk and ends like a complete utterance.
+    retain_as_reference: bool = False
     continuation_context: TTSContinuationContext | None = None
     # The tokenizer rejects an oversized continuation instead of letting the
     # scheduler silently drop it. Leave room for at least one generated frame.
@@ -261,3 +285,5 @@ class TTSAudioReply(BaseTTSFrontendMsg):
     error: str | None = None
     finish_reason: TTSFinishReason | None = None  # whole HTTP request, not an intermediate chunk
     audio_tail: TTSAudioTail | None = None
+    # Cumulative emitted PCM samples at an internal long-form chunk boundary.
+    chunk_end_samples: int | None = None

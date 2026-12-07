@@ -470,6 +470,10 @@ class TTSPromptBuilder:
             prompt = torch.cat([prompt, self._silence_tokens], dim=0)
         return prompt
 
+    def silence_lead_in(self) -> torch.Tensor | None:
+        """Sheared silence rows that a fresh prompt ends with, or None when disabled."""
+        return self._silence_tokens
+
     def speaker_slot(
         self,
         *,

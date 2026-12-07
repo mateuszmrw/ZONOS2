@@ -406,6 +406,19 @@ class TTSVocoderManager:
         codes = codes.to("cuda")
         return decode_dac(codes)
 
+    def preview_chunk(
+        self, frames: Sequence[Sequence[int]], lookahead: Sequence[Sequence[int]],
+    ) -> bytes:
+        """Decode a candidate without advancing the live PCM timeline."""
+        delay = self.n_codebooks - 1
+        count = min(len(frames), len(frames) + len(lookahead) - delay)
+        if count <= 0:
+            return b""
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        rows = torch.tensor([*frames, *lookahead], dtype=torch.int64, device=device)
+        codes = shear_up(rows, self.audio_pad_id)[:count].unsqueeze(0)
+        return decode_dac(codes)[0].numpy().astype(np.float32).tobytes()
+
     def reset(self, uid: int | None = None):
         """Reset frame buffers and decode state.
 

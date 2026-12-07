@@ -42,11 +42,20 @@ def select_fixed_reference(
     language: str,
     speaker_id: str | None,
     seed: int | None,
+    any_seed: bool = False,
 ) -> FixedReference | None:
-    if speaker_id is None or seed is None:
+    """Find the saved prompt of a speaker and language.
+
+    The seed must match the seed that the prompt was saved with, unless
+    ``any_seed`` is set. The seed only chooses the new audio; the prompt is
+    the same context either way.
+    """
+    if speaker_id is None:
         return None
     reference = references.get((language, speaker_id))
-    return reference if reference is not None and reference.seed == seed else None
+    if reference is None or any_seed:
+        return reference
+    return reference if seed is not None and reference.seed == seed else None
 
 
 def _sha256(path: Path) -> str:

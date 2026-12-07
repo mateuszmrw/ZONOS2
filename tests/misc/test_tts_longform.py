@@ -5,6 +5,7 @@ import torch
 from zonos2.tts.longform import (
     build_continuation_prompt,
     context_chunks,
+    silence_after_reference,
     split_text,
     split_text_sentences,
     split_text_words,
@@ -170,6 +171,97 @@ def test_continuation_prompt_empty_prefix():
         builder, "a b", "c", [], text_vocab=TEXT_VOCAB
     )
     assert prompt.shape == (text_rows.shape[0], N_CODEBOOKS + 1)
+
+
+def test_silence_after_reference_keeps_the_reference_complete() -> None:
+    builder = _builder()
+    lead_in = builder.silence_lead_in()
+    assert lead_in is not None
+    original = lead_in.clone()
+    # Rows generated after the end of the reference: column j of row k belongs
+    # to the reference when j > k.
+    lookahead = [[1000 + k] * N_CODEBOOKS for k in range(N_CODEBOOKS - 1)]
+    lookahead[2][5] = 1024  # An end-of-audio token is not an audio code.
+    rows = silence_after_reference(lead_in, lookahead, n_codebooks=N_CODEBOOKS)
+
+    assert rows.shape == lead_in.shape
+    for k in range(N_CODEBOOKS - 1):
+        for j in range(N_CODEBOOKS):
+            if j <= k:
+                assert rows[k, j] == lead_in[k, j]  # Silence.
+            elif (k, j) == (2, 5):
+                assert rows[k, j] == AUDIO_PAD_ID  # No saved code: padding stays.
+            else:
+                assert rows[k, j] == 1000 + k  # The reference's delayed code.
+    assert torch.equal(rows[N_CODEBOOKS - 1:], lead_in[N_CODEBOOKS - 1:])
+    assert torch.equal(rows[:, N_CODEBOOKS], lead_in[:, N_CODEBOOKS])
+    # The builder's own lead-in is shared by every fresh prompt and must not change.
+    assert torch.equal(lead_in, original)
+    # Without saved rows, or with too few, the remaining padding stays.
+    assert torch.equal(silence_after_reference(lead_in, [], n_codebooks=N_CODEBOOKS), lead_in)
+    short = silence_after_reference(lead_in, lookahead[:1], n_codebooks=N_CODEBOOKS)
+    assert torch.all(short[0, 1:N_CODEBOOKS] == 1000)
+    assert torch.equal(short[1:], lead_in[1:])
+
+
+def test_silence_after_reference_continues_silence_that_is_already_there() -> None:
+    builder = _builder()
+    lead_in = builder.silence_lead_in()
+    assert lead_in is not None
+    speech = [[7] * N_CODEBOOKS for _ in range(5)]
+
+    def stored(count: int) -> list[list[int]]:
+        # A saved prompt: speech, then the first rows of the lead-in. Where a row
+        # holds padding in the lead-in, the saved prompt holds its own delayed codes.
+        rows = [[int(value) for value in row[:N_CODEBOOKS]] for row in lead_in[:count]]
+        return [
+            *speech,
+            *([value if j <= k else 900 + k for j, value in enumerate(row)] for k, row in enumerate(rows)),
+        ]
+
+    # Nine rows hold one whole silent frame: only the rest of the lead-in is added.
+    rest = silence_after_reference(lead_in, [], n_codebooks=N_CODEBOOKS, context_rows=stored(9))
+    assert torch.equal(rest, lead_in[9:])
+    assert torch.equal(
+        silence_after_reference(lead_in, [], n_codebooks=N_CODEBOOKS, context_rows=stored(12)),
+        lead_in[12:],
+    )
+    # The whole lead-in is already there.
+    full = silence_after_reference(lead_in, [], n_codebooks=N_CODEBOOKS, context_rows=stored(17))
+    assert len(full) == 0
+    # Fewer rows can match by chance, so the whole lead-in follows.
+    for count in (0, 1, 8):
+        assert torch.equal(
+            silence_after_reference(
+                lead_in, [], n_codebooks=N_CODEBOOKS, context_rows=stored(count),
+            ),
+            lead_in,
+        )
+    # Speech that only looks like silence in its first codebook is not silence.
+    almost = stored(9)
+    almost[-1][4] = 5
+    assert torch.equal(
+        silence_after_reference(lead_in, [], n_codebooks=N_CODEBOOKS, context_rows=almost), lead_in,
+    )
+
+
+def test_continuation_prompt_can_end_with_silence() -> None:
+    builder = _builder()
+    lead_in = builder.silence_lead_in()
+    assert lead_in is not None
+    prev_codes = [[7] * N_CODEBOOKS for _ in range(4)]
+    plain = build_continuation_prompt(builder, "a b", "c", prev_codes, text_vocab=TEXT_VOCAB)
+    prompt = build_continuation_prompt(
+        builder, "a b", "c", prev_codes, text_vocab=TEXT_VOCAB, silence_rows=lead_in,
+    )
+    assert prompt.dtype == plain.dtype
+    assert torch.equal(prompt[: len(plain)], plain)
+    assert torch.equal(prompt[len(plain):], lead_in.to(prompt.dtype))
+    # Silence belongs after audio. A prompt with no audio prefix stays as it was.
+    empty = build_continuation_prompt(
+        builder, "a b", "c", [], text_vocab=TEXT_VOCAB, silence_rows=lead_in,
+    )
+    assert torch.equal(empty, build_continuation_prompt(builder, "a b", "c", [], text_vocab=TEXT_VOCAB))
 
 
 def test_windowed_indices_first_continuation_is_just_prev():

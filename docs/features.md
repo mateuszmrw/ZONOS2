@@ -33,6 +33,8 @@ Text longer than `long_form_chunk_chars` is split into chunks (`long_form_split_
 
 With `long_form_pin_anchor` (default on), the whole first chunk is pinned into every continuation prefix alongside the rolling recent window (the middle is evicted), re-grounding timbre on a stable reference to prevent voice drift over long passages.
 
+`long_form_chain_chunks` chains the chunks in groups of that size. The first chunk, or a saved speech reference, becomes a reference. The first chunk of each group continues the reference alone and starts after a short silence; the other chunks of the group also continue the chunk before them. A change in the voice then cannot build up beyond one group. The last chunk of a group ends like a complete utterance. With `1`, every chunk continues the reference alone. The setting carries across linked requests, where the server counts the chunks.
+
 `prefix_cfg_scale` applies classifier-free guidance relative to the acoustic prefix. Its unconditional twin drops the prefix and context text but keeps the speaker and emotion conditioning; `>1` tightens continuity across chunk joins while `<1`/negative loosens it. It has no effect on the first chunk. Each request uses at most one guidance twin: prefix guidance takes precedence over emotion guidance (`emotion_cfg_scale`), which takes precedence over speaker guidance (`cfg_scale`).
 
 ### Saved speech references
@@ -50,6 +52,23 @@ seed. The prompt is model context, not part of the audio response. Requests
 using continuation or audio tails keep their existing behavior.
 `GET /tts/capabilities` lists loaded references by language, speaker ID, and
 seed without returning their text or audio tokens.
+
+The `fixed_reference` request field changes when the saved prompt is used.
+The default, `"auto"`, keeps the seed match. `"required"` uses the prompt with
+any seed or with none, so a retry with another seed keeps the same voice
+context; the server returns HTTP 400 if no prompt is loaded for the speaker
+and language, or if the request also saves context or uses an audio tail.
+`"off"` never uses the prompt.
+The `X-TTS-Fixed-Reference` response header reports `applied` or `none`.
+A linked request takes its context from its parent. It cannot set this field
+and does not send the header.
+
+A saved prompt is a reference, like a response saved with
+`retain_as_reference: true`. Every chunk of a long text continues the prompt
+alone, not the chunk before it. The model starts each chunk after a short
+silence, so a chunk does not start with the end of the prompt, and each chunk
+ends like a complete utterance. Such a request therefore splits text at
+sentence ends unless it sets `long_form_split_mode` itself.
 
 ## Distributed Serving
 

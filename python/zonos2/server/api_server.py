@@ -885,9 +885,18 @@ class TTSGenerateRequest(BaseModel):
     # Opt in on the first request; continuation_of implicitly retains the next
     # context unless retain_continuation is explicitly false (the final request).
     retain_continuation: bool = False
+    # Save this response as a reference for separate clips. It is one chunk and
+    # ends like a complete utterance. A request that uses its ID as
+    # continuation_of continues the reference alone and starts after a short
+    # silence, so no sound of the reference is carried into the clip.
+    retain_as_reference: bool = False
     continuation_of: str | None = Field(default=None, min_length=1, max_length=128)
     defer_audio_tail: bool = False
     audio_tail_of: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    # Saved speech prompt of a registered speaker: "auto" uses it when the seed
+    # matches the seed it was saved with, "required" uses it with any seed and
+    # rejects the request when none is loaded, and "off" never uses it.
+    fixed_reference: Literal["auto", "required", "off"] = "auto"
     language: str = "en_us"
     text_normalization: bool = True
     temperature: float = 1.15
@@ -935,6 +944,21 @@ class TTSGenerateRequest(BaseModel):
     # Chunk splitting: "word" (greedy word packing) or "sentence" (prefer
     # sentence boundaries, falling back to words for over-long sentences).
     long_form_split_mode: Literal["word", "sentence"] = "word"
+    # Chunks chain in groups of this size, so that a change in the voice cannot
+    # build up over a long passage. The first chunk (or the saved reference) is a
+    # reference. The first chunk of each group continues the reference alone and
+    # starts after a short silence; the other chunks of the group also continue
+    # the chunk before them. 1 makes every chunk continue the reference alone.
+    long_form_chain_chunks: int | None = Field(default=None, ge=1)
+    # Experimental saved-reference controls for groups of three.
+    long_form_chain_strength: float | None = Field(default=None, gt=0, lt=1)
+    long_form_retry_final_chunk: bool = False
+    # Allow one reference-only recovery before a streamed chunk's decoder join.
+    long_form_retry_uncommitted_chunks: bool = False
+    long_form_group_end_fallback: bool = False
+    # Optional non-stream diagnostic: cumulative PCM samples emitted at each
+    # internal long-form chunk boundary. Does not change audio generation.
+    report_chunk_boundaries: bool = False
     stream: bool = True
     speaker_audio_base64: str | None = None
     speaker_audio_name: str | None = None
@@ -1194,7 +1218,8 @@ class FrontendManager:
             )
 
     async def wait_for_tts_audio(
-        self, uid: int, fade_out_ms: float = 0.0
+        self, uid: int, fade_out_ms: float = 0.0,
+        chunk_ends: List[int] | None = None,
     ) -> tuple[bytes, TTSFinishReason]:
         """Collect TTS audio and the terminal generation reason."""
         t_start = self.start_time_map.pop(uid, None)
@@ -1204,6 +1229,8 @@ class FrontendManager:
             if isinstance(ack, TTSAudioReply):
                 if ack.audio_data:
                     chunks.append(ack.audio_data)
+                if chunk_ends is not None and ack.chunk_end_samples is not None:
+                    chunk_ends.append(ack.chunk_end_samples)
                 if ack.finished:
                     finish_reason = ack.finish_reason or "failed"
                     break
@@ -1356,10 +1383,14 @@ app.add_middleware(
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
+    # A browser on another origin can read only the response headers listed here.
     expose_headers=[
         "X-TTS-Continuation-ID",
         "X-TTS-Continuation-Status-URL",
         "X-TTS-Generation-Status",
+        "X-TTS-Audio-Tail-ID",
+        "X-TTS-Audio-Status-URL",
+        "X-TTS-Fixed-Reference",
     ],
 )
 
@@ -1527,12 +1558,19 @@ async def _submit_tts_generation(
             fade_out_ms=req.fade_out_ms,
         )
     try:
+        chunk_ends: List[int] | None = [] if req.report_chunk_boundaries else None
         audio_data, finish_reason = await state.wait_for_tts_audio(
-            msg.uid, fade_out_ms=req.fade_out_ms
+            msg.uid, fade_out_ms=req.fade_out_ms, chunk_ends=chunk_ends,
         )
         return Response(
             content=audio_data, media_type="audio/pcm",
-            headers={**headers, "X-TTS-Generation-Status": finish_reason},
+            headers={
+                **headers, "X-TTS-Generation-Status": finish_reason,
+                **(
+                    {"X-TTS-Chunk-End-Samples": ",".join(map(str, chunk_ends))}
+                    if chunk_ends else {}
+                ),
+            },
         )
     finally:
         state.abort_user(msg.uid)
@@ -1642,9 +1680,38 @@ async def tts_generate(
     state = get_global_state()
     session_id = _normalize_session_id(x_tts_session_id)
     track_audio = req.defer_audio_tail or req.audio_tail_of is not None
+    if req.report_chunk_boundaries and req.stream:
+        raise HTTPException(400, "report_chunk_boundaries needs stream=false.")
+    if (
+        req.long_form_chain_strength is not None
+        or req.long_form_retry_final_chunk
+        or req.long_form_retry_uncommitted_chunks
+        or req.long_form_group_end_fallback
+    ):
+        if req.fixed_reference != "required" or req.long_form_chain_chunks != 3:
+            raise HTTPException(400, "Experimental chain controls need a required reference and groups of three.")
+        if req.long_form_chain_strength is not None and (
+            req.prefix_cfg_scale != 1.0 or req.cfg_scale != 1.0 or req.emotion_cfg_scale != 1.0
+        ):
+            raise HTTPException(400, "long_form_chain_strength cannot be combined with other guidance.")
+    retains = req.retain_continuation or req.retain_as_reference
     if track_audio and req.fade_out_ms != 0:
         raise HTTPException(400, "Audio tail requests do not support fade_out_ms.")
-    if req.retain_continuation or req.continuation_of is not None or track_audio:
+    if req.retain_as_reference and req.continuation_of is not None:
+        raise HTTPException(400, "A reference starts a new context. Remove continuation_of.")
+    if req.fixed_reference == "required" and (retains or track_audio):
+        raise HTTPException(
+            400, "A required fixed reference cannot save context or use an audio tail."
+        )
+    if req.long_form_chain_chunks is not None and req.continuation_of is None:
+        if track_audio:
+            raise HTTPException(400, "long_form_chain_chunks does not support audio tails.")
+        if req.long_form_chain_chunks > 1 and req.long_form_window_chunks < 2:
+            raise HTTPException(
+                400,
+                "long_form_chain_chunks above 1 needs long_form_window_chunks of at least 2.",
+            )
+    if retains or req.continuation_of is not None or track_audio:
         if not session_id:
             raise HTTPException(
                 status_code=400, detail="Continuation requires the X-TTS-Session-ID header."
@@ -1657,7 +1724,9 @@ async def tts_generate(
         if not req.text.strip():
             raise HTTPException(status_code=400, detail="Continuation text must not be empty.")
         if (
-            req.retain_continuation and req.continuation_of is None
+            # A reference always keeps its one chunk.
+            req.retain_continuation and not req.retain_as_reference
+            and req.continuation_of is None
             and req.long_form_window_chunks == 1 and not req.long_form_pin_anchor
         ):
             raise HTTPException(
@@ -1677,6 +1746,7 @@ async def tts_generate(
         sampling_fields = set(TTSSamplingParams.__dataclass_fields__) & set(supplied)
         allowed = sampling_fields | {
             "text", "stream", "continuation_of", "retain_continuation", "fade_out_ms",
+            "report_chunk_boundaries",
             "audio_tail_of", "defer_audio_tail",
         }
         unsupported = set(supplied) - allowed
@@ -1688,6 +1758,17 @@ async def tts_generate(
                     f"Remove these overrides: {', '.join(sorted(unsupported))}."
                 ),
             )
+        from_reference = (
+            parent.continuation_context is not None and parent.continuation_context.reference
+        )
+        chains = (parent.long_form_chain_chunks or 0) > 1
+        if from_reference and req.retain_continuation and not chains:
+            # Each clip continues the reference alone, so a clip has no context to pass on.
+            raise HTTPException(
+                400, "A clip made from a reference cannot save context. Use the reference ID again."
+            )
+        if parent.long_form_chain_chunks is not None and track_audio:
+            raise HTTPException(400, "long_form_chain_chunks does not support audio tails.")
         sampling_updates = {name: supplied[name] for name in sampling_fields}
         if "max_tokens" in sampling_updates:
             try:
@@ -1703,7 +1784,10 @@ async def tts_generate(
             uid=uid,
             text=req.text,
             sampling_params=replace(parent.sampling_params, **sampling_updates),
-            retain_continuation=req.retain_continuation if "retain_continuation" in supplied else True,
+            retain_continuation=(
+                req.retain_continuation if "retain_continuation" in supplied else not from_reference
+            ),
+            retain_as_reference=False,
             max_prompt_frames=state.config.max_seq_len - 1,
             defer_audio_tail=req.defer_audio_tail,
         )
@@ -1754,6 +1838,20 @@ async def tts_generate(
         max_tokens = _resolve_tts_max_tokens(state.config, req.max_tokens)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    # A request that saves context or uses an audio tail starts its own chain.
+    reference = (
+        None
+        if req.fixed_reference == "off" or retains or track_audio
+        else select_fixed_reference(
+            state.fixed_references,
+            language=language,
+            speaker_id=req.speaker_embedding_id,
+            seed=req.seed,
+            any_seed=req.fixed_reference == "required",
+        )
+    )
+    if req.fixed_reference == "required" and reference is None:
+        raise HTTPException(400, "No fixed reference is loaded for this speaker and language.")
     uid = state.new_user()
 
     msg = TTSTokenizeMsg(
@@ -1785,22 +1883,42 @@ async def tts_generate(
         long_form_chunk_chars=req.long_form_chunk_chars,
         long_form_window_chunks=req.long_form_window_chunks,
         long_form_pin_anchor=req.long_form_pin_anchor,
-        long_form_split_mode=req.long_form_split_mode,
-        retain_continuation=req.retain_continuation,
-        max_prompt_frames=state.config.max_seq_len - 1 if req.retain_continuation or track_audio else None,
+        # Clips made from a reference inherit this. A reference, a clip made from
+        # one and the last chunk of a group are complete utterances, so a chunk
+        # that stops inside a sentence sounds cut off.
+        long_form_split_mode=(
+            "sentence"
+            if (req.retain_as_reference or req.long_form_chain_chunks is not None)
+            and not _field_was_set(req, "long_form_split_mode")
+            else req.long_form_split_mode
+        ),
+        long_form_chain_chunks=req.long_form_chain_chunks,
+        long_form_chain_strength=req.long_form_chain_strength,
+        long_form_retry_final_chunk=req.long_form_retry_final_chunk,
+        long_form_retry_uncommitted_chunks=req.long_form_retry_uncommitted_chunks,
+        long_form_group_end_fallback=req.long_form_group_end_fallback,
+        retain_continuation=retains,
+        retain_as_reference=req.retain_as_reference,
+        max_prompt_frames=state.config.max_seq_len - 1 if retains or track_audio else None,
         defer_audio_tail=req.defer_audio_tail,
     )
-    reference = select_fixed_reference(
-        state.fixed_references,
-        language=language,
-        speaker_id=req.speaker_embedding_id,
-        seed=req.seed,
-    )
-    if reference is not None and not req.retain_continuation and not track_audio:
+    if reference is not None:
         msg = replace(
             msg,
-            long_form_window_chunks=1,
+            # Without chains each chunk continues the reference alone.
+            long_form_window_chunks=(
+                max(2, req.long_form_window_chunks)
+                if (req.long_form_chain_chunks or 1) > 1
+                else 1
+            ),
             long_form_pin_anchor=True,
+            # A chunk that no later chunk continues ends like a whole utterance,
+            # so a chunk that stops inside a sentence sounds cut off.
+            long_form_split_mode=(
+                req.long_form_split_mode
+                if _field_was_set(req, "long_form_split_mode")
+                else "sentence"
+            ),
             max_prompt_frames=state.config.max_seq_len - 1,
             continuation_context=TTSContinuationContext(
                 completed_chunks=1,
@@ -1808,9 +1926,13 @@ async def tts_generate(
                 anchor_codes=[list(row) for row in reference.prompt_codes],
                 history_text=[],
                 history_codes=[],
+                reference=True,
             ),
         )
-    return await _submit_tts_generation(state, msg, req, session_id)
+    response = await _submit_tts_generation(state, msg, req, session_id)
+    # A different seed drops an "auto" reference, so tell the client what it got.
+    response.headers["X-TTS-Fixed-Reference"] = "applied" if reference is not None else "none"
+    return response
 
 
 @app.post("/tts/speakers")
@@ -1946,6 +2068,8 @@ async def tts_capabilities():
         "text_normalization_enabled": normalization_enabled(),
         "text_norm_languages": list(SERVER_TO_NEMO_LANG),
         "audio_tail_continuation": state.config.num_tokenizer == 0,
+        "reference_clips": state.config.num_tokenizer == 0,
+        "chain_chunks": state.config.num_tokenizer == 0,
         "fixed_references": fixed_references,
         "speaker_enabled": _model_supports_speaker(state.config),
         "speaker_embedding_dim": _model_speaker_dim(state.config),

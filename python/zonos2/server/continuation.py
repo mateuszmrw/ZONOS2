@@ -117,6 +117,8 @@ class ContinuationCache:
                     replace(
                         template, text="", continuation_context=None,
                         audio_tail=None, defer_audio_tail=False,
+                        # A clip made from a reference is not a reference itself.
+                        retain_as_reference=False,
                     )
                     if retain_model else None
                 ),
@@ -195,8 +197,19 @@ class ContinuationCache:
             self._entries = {k: v for k, v in self._entries.items() if k != key}
 
     def hold_parent(self, uid: int, key: str, owner: str) -> None:
-        """Protect a usable ID from eviction until the linked request exits."""
+        """Protect a usable ID from eviction until the linked request exits.
+
+        Using an ID restarts its expiry, so a reference stays for as long as
+        requests keep using it. An ID that nothing uses still expires.
+        """
         self.get(key, owner)
+        # Put the entry last, so that a full cache evicts the least recently used ID first.
+        self._entries = {
+            **{other: entry for other, entry in self._entries.items() if other != key},
+            key: replace(
+                self._entries[key], expires_at=self._clock() + self.config.ttl_seconds
+            ),
+        }
         self._active_parents = {**self._active_parents, uid: key}
 
     def complete(

@@ -195,7 +195,9 @@ disable it.
 | `long_form_chunk_chars` | int | `150` | New text generated per step, in characters |
 | `long_form_window_chunks` | int | `2` | Total chunks fed per step; `window-1` prior chunks are teacher-forced context. `1` disables teacher forcing |
 | `long_form_pin_anchor` | bool | `true` | Pin the whole first chunk into every continuation prefix to prevent timbre drift over long passages |
-| `long_form_split_mode` | string | `"word"` | Chunking strategy: `"word"` (greedy word packing) or `"sentence"` (sentence boundaries, falling back to words for over-long sentences) |
+| `long_form_chain_chunks` | int \| null | `null` | Chain chunks in groups of this size. The first chunk of each group goes back to the first chunk (or the saved reference) alone, so a change in the voice cannot build up. `1` makes every chunk continue the first one alone |
+| `long_form_split_mode` | string | `"word"` | Chunking strategy: `"word"` (greedy word packing) or `"sentence"` (sentence boundaries, falling back to words for over-long sentences). With a saved speech reference, the default is `"sentence"` |
+| `fixed_reference` | string | `"auto"` | Use of a [saved speech reference](docs/features.md#saved-speech-references): `"auto"` uses it when the seed matches the seed it was saved with, `"required"` uses it with any seed and returns HTTP 400 if none is loaded, `"off"` never uses it. The `X-TTS-Fixed-Reference` response header reports `applied` or `none` |
 | `stream` | bool | `true` | Stream audio chunks |
 
 **Response:** Raw PCM audio (`audio/pcm`, float32, 44.1 kHz, mono). Headers include `X-Audio-Sample-Rate`, `X-Audio-Channels`, `X-Audio-Format`.
@@ -249,9 +251,9 @@ With the default `long_form_window_chunks: 2`, it also keeps the most recent chu
 If `long_form_window_chunks` is `1`, enable `long_form_pin_anchor` to save context.
 If you ask to save context with a one-chunk window and pinning off, the server returns HTTP 400.
 
-If a request saves context, the server turns off the control for trailing silence.
-The server trims three frames from the end of a completed chunk before it saves that chunk.
+If a request saves context or defers its audio tail, the server turns off the control for trailing silence.
 It does the same for chunks in the middle of a long-form request.
+The server saves a completed chunk up to the end of its audio and does not trim it.
 
 #### Play separate clips with a pause
 
@@ -262,7 +264,8 @@ The server does not send the reference audio again.
 
 To make separate clips with the same reference:
 
-1. Generate a short passage in the voice that you want with `retain_continuation: true`.
+1. Generate a short passage in the voice that you want with `retain_as_reference: true`.
+   End its text with a full stop, a question mark, or an exclamation mark.
 2. Make sure that the saved reference is [usable](#completion-and-retry).
 3. Use the same `X-TTS-Session-ID` that you used to save the reference.
 4. Use the original reference ID as `continuation_of` for every clip.
@@ -272,8 +275,6 @@ To make separate clips with the same reference:
    {
      "text": "Please have your identity card ready.",
      "continuation_of": "<reference-id>",
-     "retain_continuation": false,
-     "defer_audio_tail": false,
      "stream": false
    }
    ```
@@ -281,7 +282,23 @@ To make separate clips with the same reference:
 6. Make sure that `X-TTS-Generation-Status` is `complete`.
 7. Save the returned PCM as a WAV file.
 
-Setting `retain_continuation: false` does not remove the original reference from the cache.
+With `retain_as_reference: true`, the server saves the response as a reference:
+
+- The reference is one chunk. It ends like a complete utterance, so its last sound dies away inside it.
+- Each clip continues the reference alone. The model starts a clip after a short silence, so the clip does not start with the end of the reference.
+- Each clip ends like a complete utterance. The server splits a long clip at sentence ends.
+- A clip does not save context. If you set `retain_continuation: true` on a clip, the server returns HTTP 400.
+
+Do not save the passage with `retain_continuation: true` for this use.
+That setting is for speech that the next response continues.
+The server then saves the passage before its last sound has died away, and each clip starts by finishing that sound.
+`/tts/capabilities` reports this feature as `reference_clips`.
+
+A clip does not remove the reference from the cache.
+Each clip that uses the reference restarts the time before the reference [expires](#cache-limits).
+If no clip uses the reference for that time, it expires and you must generate a new one.
+A new reference can sound different from the old one.
+To keep one reference across restarts and replicas, use a [saved speech reference](docs/features.md#saved-speech-references).
 
 Leave out `audio_tail_of` for these clips.
 With a linked tail, a response can start with the ending of the previous clip.
@@ -290,6 +307,42 @@ A pause between responses can interrupt a sentence.
 Play each WAV to the end.
 Add the pause in your player.
 If you play the WAV files without a pause, the join can still be audible.
+
+#### Keep the voice steady over a long passage
+
+When each chunk continues the chunk before it, a small change in the voice can build up over a long passage.
+To stop this, set `long_form_chain_chunks` on the first request:
+
+```json
+{
+  "text": "A long passage with many sentences.",
+  "long_form": true,
+  "long_form_chain_chunks": 3
+}
+```
+
+The server then chains the chunks in groups of that size:
+
+- The first chunk becomes a reference. It ends like a complete utterance.
+- The first chunk of each group continues the reference alone and starts after a short silence.
+- The other chunks of a group also continue the chunk before them, so the speech flows inside the group.
+- The last chunk of a group ends like a complete utterance, because the next chunk does not continue it.
+
+With `long_form_chain_chunks: 1`, every chunk continues the reference alone.
+Without the setting, the chunks never go back to the first chunk.
+
+The setting also works across linked requests.
+Send it with the first request, and use each new ID as `continuation_of` for the next request.
+The server counts the chunks and goes back to the reference by itself.
+With a group size above `1`, a clip made from a reference can save context with `retain_continuation: true`.
+
+A [saved speech reference](docs/features.md#saved-speech-references) takes the place of the first chunk.
+Without the setting, each chunk continues the saved reference alone.
+
+The server splits the text at sentence ends unless you set `long_form_split_mode`.
+A group size above `1` needs `long_form_window_chunks` of at least `2`.
+You cannot use the setting with `defer_audio_tail` or `audio_tail_of`.
+`/tts/capabilities` reports this feature as `chain_chunks`.
 
 #### Play separate responses as one track
 
@@ -386,8 +439,11 @@ To change a limit, set its environment variable before you start the server:
 | Audio frames per entry | 4096 | `ZONOS2_CONTINUATION_MAX_FRAMES` |
 | Text bytes per entry | 16384 | `ZONOS2_CONTINUATION_MAX_TEXT_BYTES` |
 
-When the cache fills, the server removes older entries that are not pending or in use.
-An entry can still expire while a request uses it.
+A request that uses an ID as `continuation_of` restarts the time before that ID expires.
+Status checks and audio tails do not restart it.
+When the cache fills, the server removes entries that are not pending or in use.
+It starts with the entry that was created or last used the longest time ago.
+An entry can still expire while a long request uses it.
 The server returns HTTP 404 for an unknown ID, an expired ID, or an ID from another session.
 If you try to reuse pending or unusable context, the server returns HTTP 409.
 If a full cache has no entry that the server can remove, a request that saves context returns HTTP 503.
